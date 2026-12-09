@@ -1,7 +1,9 @@
 //! Flux Terminal's native desktop entry point.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod icons;
 mod input;
+mod preferences;
 pub use flux_terminal::terminal;
 mod theme;
 mod ui;
@@ -44,40 +46,42 @@ fn main() {
     if std::env::var_os("FLUX_DIAGNOSTICS").is_some() && log::set_logger(&DIAGNOSTICS).is_ok() {
         log::set_max_level(log::LevelFilter::Debug);
     }
-    Application::new().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1136.0), px(740.0)), cx);
-        let options = WindowOptions {
-            titlebar: Some(TitlebarOptions {
-                title: Some("Flux Terminal".into()),
-                appears_transparent: true,
-                traffic_light_position: None,
-            }),
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(720.0), px(460.0))),
-            window_decorations: Some(WindowDecorations::Client),
-            app_id: Some("org.flux.Terminal".to_string()),
-            ..Default::default()
-        };
-        match cx.open_window(options, |window, cx| {
-            window.set_window_title("Flux Terminal");
-            let root = cx.new(|cx| ui::Workspace::new(cx));
-            root.update(cx, |view, cx| view.start(window, cx));
-            root
-        }) {
-            Ok(_) => {
-                eprintln!("Flux Terminal: window opened");
-                cx.activate(true);
+    Application::new()
+        .with_assets(icons::Icons)
+        .run(|cx: &mut App| {
+            let bounds = Bounds::centered(None, size(px(1136.0), px(740.0)), cx);
+            let options = WindowOptions {
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Flux Terminal".into()),
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(720.0), px(460.0))),
+                window_decorations: Some(WindowDecorations::Client),
+                app_id: Some("org.flux.Terminal".to_string()),
+                ..Default::default()
+            };
+            match cx.open_window(options, |window, cx| {
+                window.set_window_title("Flux Terminal");
+                let root = cx.new(|cx| ui::Workspace::new(cx));
+                root.update(cx, |view, cx| view.start(window, cx));
+                root
+            }) {
+                Ok(_) => {
+                    eprintln!("Flux Terminal: window opened");
+                    cx.activate(true);
+                }
+                Err(error) => {
+                    eprintln!("Flux Terminal could not open a window: {error}");
+                    cx.quit();
+                }
             }
-            Err(error) => {
-                eprintln!("Flux Terminal could not open a window: {error}");
-                cx.quit();
-            }
-        }
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-    });
+            cx.on_window_closed(|cx| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+        });
 }

@@ -2,30 +2,132 @@ name: Verify native terminal
 
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   native:
-    name: ${{ matrix.os }} / Rust tests
+    name: ${{ matrix.os }} / native tests and package
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022, ubuntu-24.04]
+        include:
+          - os: windows-2022
+            asset: windows-x64
+            target: x86_64-pc-windows-msvc
+          - os: ubuntu-24.04
+            asset: linux-x64
+            target: x86_64-unknown-linux-gnu
     env:
       CARGO_TERM_COLOR: always
       RUSTFLAGS: -D warnings
       RUSTDOCFLAGS: -D warnings
+      CARGO_TARGET_DIR: target
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Verify Rust
         run: rustc -Vv
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libx11-dev libfontconfig1-dev libfreetype-dev libvulkan-dev
-      - run: cargo test --locked
-      - run: cargo doc --locked --no-deps
-      - run: cargo build --locked --release
+        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libx11-dev libfontconfig1-dev libfreetype-dev libvulkan-dev zip
+      - name: Test native terminal and PTY
+        run: cargo test --locked --target ${{ matrix.target }}
+      - name: Check Rustdoc
+        run: cargo doc --locked --no-deps --target ${{ matrix.target }}
+      - name: Build release executable
+        run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: Package Windows x64
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path package,package/docs,package/examples,release-files | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/flux-terminal.exe package/
+          Copy-Item README.md package/
+          Copy-Item docs/USAGE.md package/docs/
+          Copy-Item examples/theme.toml package/examples/
+          $asset = 'flux-terminal-windows-x64.zip'
+          Compress-Archive -Path package/* -DestinationPath "release-files/$asset"
+          $hash = (Get-FileHash "release-files/$asset" -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText("$PWD/release-files/$asset.sha256", "$hash  $asset`n")
+      - name: Package Linux x64
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p package/docs package/examples release-files
+          install -m 0755 target/x86_64-unknown-linux-gnu/release/flux-terminal package/
+          cp README.md package/
+          cp docs/USAGE.md package/docs/
+          cp examples/theme.toml package/examples/
+          (cd package && zip -qr ../release-files/flux-terminal-linux-x64.zip ./*)
+          (cd release-files && sha256sum flux-terminal-linux-x64.zip > flux-terminal-linux-x64.zip.sha256)
+      - name: Save packages from the verified build
+        uses: actions/upload-artifact@v4
+        with:
+          name: flux-terminal-${{ matrix.asset }}
+          path: release-files/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish versioned GitHub release
+    if: github.repository == 'Nopass0/flux-terminal' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    needs: native
+    timeout-minutes: 8
+    concurrency:
+      group: flux-terminal-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: flux-terminal-windows-x64
+          path: release-files
+      - uses: actions/download-artifact@v4
+        with:
+          name: flux-terminal-linux-x64
+          path: release-files
+      - name: Verify and publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="v$version"
+          cd release-files
+          for platform in windows-x64 linux-x64; do
+            name="flux-terminal-$platform.zip"
+            [[ -s "$name" && -s "$name.sha256" ]]
+            sha256sum --strict -c "$name.sha256"
+            unzip -tqq "$name"
+          done
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" != "$GITHUB_SHA" ]]; then
+            echo "A newer commit is on main; this run will not publish."
+            exit 0
+          fi
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag already exists; assets will never be replaced."
+            exit 0
+          fi
+          if existing=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.sha' 2>/dev/null); then
+            [[ "$existing" = "$GITHUB_SHA" ]] || { echo "$tag already points elsewhere."; exit 1; }
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Flux Terminal $version" --generate-notes \
+            flux-terminal-windows-x64.zip flux-terminal-windows-x64.zip.sha256 \
+            flux-terminal-linux-x64.zip flux-terminal-linux-x64.zip.sha256
