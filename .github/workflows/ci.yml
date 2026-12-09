@@ -1,0 +1,31 @@
+name: Verify native terminal
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: ${{ matrix.os }} / Rust tests
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTFLAGS: -D warnings
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify Rust
+        run: rustc -Vv
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libx11-dev libfontconfig1-dev libfreetype-dev libvulkan-dev
+      - run: cargo test --locked
+      - run: cargo doc --locked --no-deps
+      - run: cargo build --locked --release

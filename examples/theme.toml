@@ -1,0 +1,7 @@
+[theme]
+preset = "violet"
+accent = "#C4A0FF"
+background = "#13111D"
+foreground = "#E9E3FA"
+font_size = 14
+motion = true

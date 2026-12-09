@@ -1,0 +1,26 @@
+[package]
+name = "flux-terminal"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+description = "Windows-first, themed native terminal built on Zed's GPUI"
+
+[dependencies]
+portable-pty = "=0.9.0"
+vt100 = "=0.16.2"
+gpui = { version = "=0.2.2", default-features = false, features = ["x11"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+log = "0.4"
+
+[profile.dev]
+debug = 0
+incremental = false
+[profile.test]
+debug = 0
+incremental = false
+
+# GPUI 0.2.2's zed-async-tar pins xattr 0.2.x. libc removed its
+# Linux-only ENOATTR alias; kernel xattrs report ENODATA on Linux.
+[patch.crates-io]
+xattr = { path = "vendor/xattr" }
