@@ -1,0 +1,25 @@
+version: 1
+project_name: Flux Terminal
+services:
+  desktop:
+    path: .
+    language: rust
+    tags: [gui, gpui, local]
+    run: cargo run --locked
+    watch: false
+    restart_on_change: false
+    tests:
+      cmd: cargo test --locked
+profiles:
+  desktop:
+    services: [desktop]
+    description: Flux Terminal native window
+build:
+  output_dir: target/dev-manager/debug
+  clean: false
+  stages:
+    - name: Compile Flux Terminal (debug)
+      source: desktop
+      command: cargo build --locked
+aliases:
+  ls: dm lua dev/commands.lua

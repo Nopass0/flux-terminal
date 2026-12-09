@@ -1,5 +1,6 @@
 //! Native GPUI chrome, terminal viewport and user interaction.
 
+use crate::preferences::Preferences;
 use crate::{
     input::{Input, terminal_input},
     terminal::{Shell, Snapshot, Terminal},
@@ -15,7 +16,7 @@ use std::{path::PathBuf, time::Duration};
 /// Keep accidental repeated shortcuts from spawning unlimited shell processes.
 const MAX_TABS: usize = 8;
 /// Minimum height reserved for a readable scrollback and prompt.
-const CHROME_HEIGHT: f32 = 138.0;
+const CHROME_HEIGHT: f32 = 107.0;
 /// Extra height reserved when the live Find field is present.
 const FIND_HEIGHT: f32 = 34.0;
 
@@ -44,11 +45,15 @@ pub struct Workspace {
     theme: Theme,
     palette: usize,
     theme_config: Option<PathBuf>,
-    palette_open: bool,
+    settings_open: bool,
+    settings_selected: bool,
+    prefs: Preferences,
     search: Option<Search>,
     motion_key: usize,
     status: Option<String>,
     logged_frame: bool,
+    interface_font: SharedString,
+    terminal_font: SharedString,
 }
 
 impl Workspace {
@@ -58,7 +63,7 @@ impl Workspace {
     /// built-in theme and a visible status message rather than blocking startup.
     pub fn new(cx: &mut Context<Self>) -> Self {
         let theme_config = theme::config_path();
-        let (theme, status) = match theme_config
+        let (mut theme, mut status) = match theme_config
             .as_deref()
             .filter(|p| p.exists())
             .map(theme::load)
@@ -67,19 +72,44 @@ impl Workspace {
             Some(Err(error)) => (Theme::preset(0), Some(format!("Theme not loaded: {error}"))),
             None => (Theme::preset(0), None),
         };
+        let prefs = match Preferences::load() {
+            Ok(prefs) => prefs,
+            Err(error) => {
+                status = Some(format!("Settings not loaded: {error}"));
+                Preferences::default()
+            }
+        };
+        if let Some(index) = prefs.preset {
+            theme = Theme::preset(index);
+        }
+        if let Some(motion) = prefs.motion {
+            theme.motion = motion;
+        }
+        if let Some(size) = prefs.font_size {
+            theme.font_size = size;
+        }
+        let palette = match theme.name {
+            "Violet" => 1,
+            "Glacier" => 2,
+            _ => 0,
+        };
         Self {
             focus: cx.focus_handle(),
             tabs: Vec::new(),
             active: 0,
             serial: 0,
             theme,
-            palette: 0,
+            palette,
             theme_config,
-            palette_open: false,
+            settings_open: false,
+            settings_selected: false,
+            prefs,
             search: None,
             motion_key: 0,
             status,
             logged_frame: false,
+            interface_font: "sans-serif".into(),
+            terminal_font: "monospace".into(),
         }
     }
 
@@ -87,8 +117,24 @@ impl Workspace {
     ///
     /// Polling backs off at idle; only new output or input invalidates the view.
     pub fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let installed = window.text_system().all_font_names();
+        self.interface_font = choose_font(
+            &installed,
+            &["Inter", "Segoe UI Variable Text", "Segoe UI", "DejaVu Sans"],
+            "sans-serif",
+        );
+        self.terminal_font = choose_font(
+            &installed,
+            &[
+                "Cascadia Mono",
+                "JetBrains Mono",
+                "Consolas",
+                "DejaVu Sans Mono",
+            ],
+            "monospace",
+        );
         window.focus(&self.focus);
-        self.open_tab(Shell::Default, window, cx);
+        self.open_default(window, cx);
         let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             let mut interval = 16;
@@ -116,10 +162,54 @@ impl Workspace {
         if tab.revision == Some(revision) {
             return false;
         }
-        tab.snapshot = Some(process.snapshot());
+        let snapshot = process.snapshot();
+        if tab
+            .snapshot
+            .as_ref()
+            .is_none_or(|old| old.lines.iter().all(|line| line.is_empty()))
+            && snapshot.lines.iter().any(|line| !line.is_empty())
+        {
+            log::debug!("PTY tab {} posted its first visible text", tab.id + 1);
+        }
+        tab.snapshot = Some(snapshot);
         tab.revision = Some(revision);
         cx.notify();
         true
+    }
+
+    /// Open a fresh terminal using the saved default shell for this platform.
+    fn open_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shell = match self.prefs.shell.as_deref() {
+            Some("cmd") if cfg!(windows) => Shell::CommandPrompt,
+            Some("powershell") if cfg!(windows) => Shell::PowerShell,
+            Some("bash") if !cfg!(windows) => Shell::Bash,
+            _ => Shell::Default,
+        };
+        self.open_tab(shell, window, cx);
+    }
+
+    /// Select the Settings tab without creating or closing a shell.
+    fn open_settings(&mut self, cx: &mut Context<Self>) {
+        log::debug!("settings tab opened");
+        self.settings_open = true;
+        self.settings_selected = true;
+        self.search = None;
+        cx.notify();
+    }
+
+    /// Close only the Settings tab and return to the selected shell.
+    fn close_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_open = false;
+        self.settings_selected = false;
+        cx.notify();
+    }
+
+    /// Persist view preferences or display a recoverable write error.
+    fn save_preferences(&mut self, cx: &mut Context<Self>) {
+        if let Err(error) = self.prefs.save() {
+            self.status = Some(format!("Settings not saved: {error}"));
+        }
+        cx.notify();
     }
 
     /// Start a separate PTY in the requested shell without blocking window drawing.
@@ -133,6 +223,7 @@ impl Workspace {
         let id = self.serial;
         self.serial += 1;
         self.active = self.tabs.len();
+        self.settings_selected = false;
         self.tabs.push(Tab {
             id,
             shell,
@@ -184,12 +275,7 @@ impl Workspace {
     fn grid(&self, window: &Window) -> (u16, u16) {
         let dims = window.viewport_size();
         let (width, height) = (f32::from(dims.width), f32::from(dims.height));
-        let panel_width = if self.palette_open && width > 900.0 {
-            232.0
-        } else {
-            0.0
-        };
-        let columns = ((width - 51.0 - panel_width) / (self.theme.font_size * 0.607)).floor();
+        let columns = ((width - 51.0) / (self.theme.font_size * 0.607)).floor();
         let finder_height = if self.search.is_some() {
             FIND_HEIGHT
         } else {
@@ -259,28 +345,37 @@ impl Workspace {
         let key = k.key.as_str();
         let ctrl = mods.control && !mods.alt && !mods.platform;
         if ctrl && !mods.shift && key == "tab" {
-            if !self.tabs.is_empty() {
+            if self.settings_selected && !self.tabs.is_empty() {
+                self.settings_selected = false;
+                self.active = 0;
+            } else if self.settings_open && self.active + 1 >= self.tabs.len() {
+                self.settings_selected = true;
+            } else if !self.tabs.is_empty() {
                 self.active = (self.active + 1) % self.tabs.len();
             }
             self.motion_key += 1;
             cx.notify();
         } else if ctrl && mods.shift && matches!(key, "t" | "w" | "v" | "c" | "f" | "p") {
             match key {
-                "t" => self.open_tab(Shell::Default, window, cx),
+                "t" => self.open_default(window, cx),
+                "w" if self.settings_selected => self.close_settings(cx),
                 "w" => self.close_tab(cx),
                 "v" => self.paste(cx),
                 "c" => self.copy_view(cx),
                 "f" => {
+                    self.settings_selected = false;
                     self.search = Some(Search {
                         query: String::new(),
                     });
                     cx.notify();
                 }
-                "p" => {
-                    self.palette_open = !self.palette_open;
-                    cx.notify();
-                }
+                "p" => self.open_settings(cx),
                 _ => {}
+            }
+        } else if self.settings_selected {
+            if key == "escape" {
+                self.settings_selected = false;
+                cx.notify();
             }
         } else if let Some(search) = self.search.as_mut() {
             match key {
@@ -336,13 +431,15 @@ impl Workspace {
 
     /// Apply a bundled palette and schedule one short state transition.
     fn apply_palette(&mut self, index: usize, cx: &mut Context<Self>) {
-        let motion = self.theme.motion;
+        let (motion, font_size) = (self.theme.motion, self.theme.font_size);
         self.palette = index;
+        self.prefs.preset = Some(index);
         self.theme = Theme::preset(index);
         self.theme.motion = motion;
+        self.theme.font_size = font_size;
         self.motion_key += 1;
         self.status = Some(format!("{} theme", self.theme.name));
-        cx.notify();
+        self.save_preferences(cx);
     }
 
     /// Re-read the custom theme; malformed input does not replace the last good color set.
@@ -351,6 +448,18 @@ impl Workspace {
             Some(path) => match theme::load(path) {
                 Ok(theme) => {
                     self.theme = theme;
+                    self.prefs.preset = None;
+                    if let Some(motion) = self.prefs.motion {
+                        self.theme.motion = motion;
+                    }
+                    if let Some(size) = self.prefs.font_size {
+                        self.theme.font_size = size;
+                    }
+                    self.palette = match self.theme.name {
+                        "Violet" => 1,
+                        "Glacier" => 2,
+                        _ => 0,
+                    };
                     self.motion_key += 1;
                     "Custom theme reloaded".into()
                 }
@@ -358,135 +467,144 @@ impl Workspace {
             },
             None => "No theme path; set FLUX_TERMINAL_CONFIG".into(),
         });
-        cx.notify();
+        self.save_preferences(cx);
     }
 
-    /// Build the draggable Windows-friendly title area and caption buttons.
+    /// Build a unified title bar: tabs, a drag-only spacer, and small controls.
+    ///
+    /// The native title remains set for the task switcher, but it is not drawn.
+    /// Tab controls stay separate from the native draggable hit area.
     fn chrome(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
-        let theme = self.theme;
-        let icon = if window.is_maximized() { "❐" } else { "□" };
+        let t = self.theme;
+        let maximize_icon = if window.is_maximized() {
+            "icons/restore.svg"
+        } else {
+            "icons/maximize.svg"
+        };
         div()
             .flex()
             .items_center()
-            .h(px(36.))
+            .h(px(42.))
             .flex_shrink_0()
-            .bg(rgb(theme.panel))
-            .border_b_1()
-            .border_color(rgb(theme.border))
-            .px_3()
+            .bg(rgb(t.panel))
+            .px_2()
             .gap_2()
+            .child(
+                div()
+                    .id("caption-tabs")
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .min_w_0()
+                    .overflow_x_scroll()
+                    .max_w(px(
+                        (f32::from(window.viewport_size().width) - 295.).max(180.)
+                    ))
+                    .children(self.tabs.iter().enumerate().map(|(index, tab)| {
+                        let active = !self.settings_selected && self.active == index;
+                        div()
+                            .id(("tab", tab.id))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .h(px(28.))
+                            .px_2()
+                            .rounded(px(7.))
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .text_color(rgb(if active { t.foreground } else { t.muted }))
+                            .bg(rgb(if active { t.background } else { t.panel }))
+                            .hover(move |style| style.bg(rgb(t.border)))
+                            .child(frame_icon(
+                                "icons/terminal.svg",
+                                if active { t.accent } else { t.muted },
+                            ))
+                            .child(format!("{} {}", shell_label(tab.shell), tab.id + 1))
+                            .when(active, |view| {
+                                view.child(
+                                    icon_button(("tab-close", tab.id), "icons/close.svg", t)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.close_tab(cx);
+                                        })),
+                                )
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.active = index;
+                                this.settings_selected = false;
+                                this.motion_key += 1;
+                                window.focus(&this.focus);
+                                cx.notify();
+                            }))
+                    }))
+                    .when(self.settings_open, |view| {
+                        view.child(
+                            button("settings-tab", "Settings", t)
+                                .flex_shrink_0()
+                                .bg(rgb(if self.settings_selected {
+                                    t.background
+                                } else {
+                                    t.panel
+                                }))
+                                .child(
+                                    icon_button("settings-tab-close", "icons/close.svg", t)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.close_settings(cx);
+                                        })),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
+                        )
+                    }),
+            )
+            .child(
+                icon_button("new", "icons/plus.svg", t)
+                    .on_click(cx.listener(|this, _, window, cx| this.open_default(window, cx))),
+            )
             .child(
                 div()
                     .id("caption-drag")
                     .window_control_area(WindowControlArea::Drag)
+                    .flex_1()
+                    .min_w(px(12.))
+                    .h_full()
                     .on_mouse_down(MouseButton::Left, |event, window, _| {
                         if event.click_count == 2 {
                             window.zoom_window();
                         } else {
                             window.start_window_move();
                         }
-                    })
-                    .flex()
-                    .items_center()
-                    .flex_1()
-                    .h_full()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .size(px(20.))
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(6.))
-                            .bg(rgb(theme.accent))
-                            .text_color(rgb(theme.background))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child("›_"),
-                    )
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_size(px(14.))
-                            .child("Flux Terminal"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(rgb(theme.muted))
-                            .child("  /  Native workspace"),
-                    ),
+                    }),
             )
             .child(
-                button("caption-min", "–", theme).on_click(|_, window, _| window.minimize_window()),
+                icon_button("search", "icons/search.svg", t).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.settings_selected = false;
+                        this.search = this.search.is_none().then(|| Search {
+                            query: String::new(),
+                        });
+                        cx.notify();
+                    },
+                )),
             )
-            .child(button("caption-max", icon, theme).on_click(|_, window, _| window.zoom_window()))
             .child(
-                button("caption-close", "×", theme)
-                    .on_click(cx.listener(|_, _, window, _| window.remove_window())),
+                icon_button("settings", "icons/settings.svg", t)
+                    .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
             )
-    }
-
-    /// Build keyboard-accessible tabs and quick actions around the terminal.
-    fn toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
-        let t = self.theme;
-        let toggles = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .flex_shrink_0()
+            .child(div().h(px(14.)).w(px(1.)).bg(rgb(t.border)))
             .child(
-                button("search", "Find", t).on_click(cx.listener(|this, _, _, cx| {
-                    this.search = this.search.is_none().then(|| Search {
-                        query: String::new(),
-                    });
-                    cx.notify();
-                })),
+                icon_button("caption-min", "icons/minimize.svg", t)
+                    .on_click(|_, window, _| window.minimize_window()),
             )
-            .child(button("palette", "◈  Appearance", t).on_click(cx.listener(
-                |this, _, _, cx| {
-                    this.palette_open = !this.palette_open;
-                    cx.notify();
-                },
-            )));
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .h(px(38.))
-            .flex_shrink_0()
-            .px_3()
-            .gap_2()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_1()
-                    .overflow_hidden()
-                    .gap_2()
-                    .children(self.tabs.iter().enumerate().map(|(index, tab)| {
-                        let active = self.active == index;
-                        let label = format!("{:02}  {}", tab.id + 1, shell_label(tab.shell));
-                        button(("tab", tab.id), label, t)
-                            .bg(rgb(if active { t.panel } else { t.background }))
-                            .text_color(rgb(if active { t.accent } else { t.muted }))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.active = index;
-                                this.motion_key += 1;
-                                window.focus(&this.focus);
-                                cx.notify();
-                            }))
-                    }))
-                    .child(button("new", "+", t).on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.open_tab(Shell::Default, window, cx)
-                        }),
-                    ))
-                    .child(
-                        button("close-tab", "×", t)
-                            .on_click(cx.listener(|this, _, _, cx| this.close_tab(cx))),
-                    ),
+                icon_button("caption-max", maximize_icon, t)
+                    .on_click(|_, window, _| window.zoom_window()),
             )
-            .child(toggles)
+            .child(
+                icon_button("caption-close", "icons/close.svg", t)
+                    .on_click(|_, window, _| window.remove_window()),
+            )
     }
 
     /// Build an optional live, keyboard-driven search strip for the visible viewport.
@@ -544,7 +662,7 @@ impl Workspace {
         )
     }
 
-    /// Build a scrollable appearance panel with preset previews and shell options.
+    /// Build the appearance card with palette previews, motion and theme reload.
     fn palette(&self, cx: &Context<Self>) -> impl IntoElement {
         let t = self.theme;
         div()
@@ -586,36 +704,64 @@ impl Workspace {
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.theme.motion = !this.theme.motion;
-                    cx.notify();
+                    this.prefs.motion = Some(this.theme.motion);
+                    this.save_preferences(cx);
                 })),
             )
             .child(
                 button("reload", "Reload theme.toml", t)
                     .on_click(cx.listener(|this, _, _, cx| this.reload_theme(cx))),
             )
-            .child(section("NEW SESSION", "Choose a shell", t))
-            .child(
-                button(
-                    "shell-choice",
-                    if cfg!(windows) {
-                        "Command Prompt"
-                    } else {
-                        "Bash"
-                    },
-                    t,
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.open_tab(
-                        if cfg!(windows) {
-                            Shell::CommandPrompt
-                        } else {
-                            Shell::Bash
-                        },
-                        window,
-                        cx,
-                    )
-                })),
-            )
+    }
+
+    /// Render the independent settings tab: real appearance, text and shell controls.
+    fn settings_view(&self, cx: &Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let profiles = if cfg!(windows) {
+            [("default", "PowerShell"), ("cmd", "Command Prompt")]
+        } else {
+            [("default", "Login shell"), ("bash", "Bash")]
+        };
+        div().id("settings-view").flex_1().min_h_0().overflow_y_scroll()
+            .child(div().flex().flex_col().p_5().gap_4()
+                .child(div().flex().flex_col().gap_1()
+                    .child(div().text_size(px(10.)).text_color(rgb(t.accent)).child("WORKSPACE / PREFERENCES"))
+                    .child(div().text_size(px(23.)).font_weight(gpui::FontWeight::SEMIBOLD).child("Settings"))
+                    .child(div().text_size(px(12.)).text_color(rgb(t.muted)).child("Make the terminal yours. Shell profiles stay untouched.")))
+                .child(div().flex().flex_wrap().gap_3()
+                    .child(self.palette(cx))
+                    .child(settings_card(t)
+                        .child(section("TEXT", "Terminal type", t))
+                        .child(div().text_size(px(12.)).text_color(rgb(t.muted)).child(self.terminal_font.clone()))
+                        .child(div().flex().items_center().gap_2()
+                            .child(button("smaller-text", "−", t).on_click(cx.listener(|this, _, _, cx| this.adjust_font(-1., cx))))
+                            .child(format!("{:.0} px", t.font_size))
+                            .child(button("larger-text", "+", t).on_click(cx.listener(|this, _, _, cx| this.adjust_font(1., cx)))))
+                        .child(div().text_size(px(11.)).text_color(rgb(t.muted)).child("Applies to every terminal tab.")))
+                    .child(settings_card(t)
+                        .child(section("SESSION", "Default shell", t))
+                        .children(profiles.into_iter().enumerate().map(|(index, (id, label))| {
+                            let selected = self.prefs.shell.as_deref().unwrap_or("default") == id;
+                            button(("profile", index), label, t).justify_between()
+                                .bg(rgb(if selected { t.border } else { t.panel }))
+                                .child(if selected { "Selected" } else { "Select" })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.prefs.shell = Some(id.into());
+                                    this.save_preferences(cx);
+                                }))
+                        }))
+                        .child(button("open-configured-profile", "Open a new terminal", t)
+                            .on_click(cx.listener(|this, _, window, cx| this.open_default(window, cx))))
+                        .child(div().text_size(px(11.)).text_color(rgb(t.muted)).child("Existing sessions keep running."))))
+                .child(div().text_size(px(11.)).text_color(rgb(t.muted))
+                    .child("Ctrl+Shift+T  New tab    /    Ctrl+Shift+F  Find    /    Ctrl+Shift+P  Settings")))
+    }
+
+    /// Adjust terminal glyph size within the supported range and write the override.
+    fn adjust_font(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.theme.font_size = (self.theme.font_size + delta).clamp(10., 22.);
+        self.prefs.font_size = Some(self.theme.font_size);
+        self.save_preferences(cx);
     }
 
     /// Draw a bounded snapshot as color runs rather than one element per cell.
@@ -672,11 +818,7 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .flex_1()
-                .font_family(if cfg!(windows) {
-                    "Consolas"
-                } else {
-                    "DejaVu Sans Mono"
-                })
+                .font_family(self.terminal_font.clone())
                 .text_size(px(t.font_size))
                 .line_height(px(t.font_size + 5.))
                 .children(rows);
@@ -796,7 +938,6 @@ impl Render for Workspace {
         }
         self.synchronize_size(window);
         let t = self.theme;
-        let narrow = f32::from(window.viewport_size().width) <= 900.0;
         let rail = div().h(px(1.)).flex_shrink_0().bg(rgb(t.accent));
         let rail = if t.motion {
             rail.with_animation(
@@ -814,7 +955,7 @@ impl Render for Workspace {
             .unwrap_or_else(|| match self.tabs.get(self.active) {
                 None => "NO SESSION".into(),
                 Some(tab) if tab.error.is_some() => "STARTUP FAILED".into(),
-                Some(tab) if tab.terminal.is_none() => "STARTING SHELL".into(),
+                Some(tab) if tab.snapshot.is_none() => "STARTING SHELL".into(),
                 Some(tab) if tab.snapshot.as_ref().is_some_and(|s| !s.running) => {
                     "SESSION ENDED".into()
                 }
@@ -827,31 +968,21 @@ impl Render for Workspace {
             .flex()
             .mx_3()
             .gap_3()
-            .child(self.terminal(cx))
-            .when(self.palette_open && !narrow, |view| {
-                view.child(self.palette(cx))
-            });
+            .child(self.terminal(cx));
         div()
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(t.background))
             .text_color(rgb(t.foreground))
+            .font_family(self.interface_font.clone())
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .child(self.chrome(window, cx))
             .child(rail)
-            .child(self.toolbar(cx))
             .children(self.search_bar(cx))
-            .child(if self.palette_open && narrow {
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .mx_3()
-                    .flex()
-                    .justify_center()
-                    .child(self.palette(cx))
-                    .into_any_element()
+            .child(if self.settings_selected {
+                self.settings_view(cx).into_any_element()
             } else {
                 workspace.into_any_element()
             })
@@ -875,7 +1006,7 @@ impl Render for Workspace {
                             .child(state),
                     )
                     .child(format!("{cols} × {rows}    /    UTF-8    /    {}", t.name))
-                    .child("FLUX    /    01"),
+                    .child("PTY"),
             )
     }
 }
@@ -936,4 +1067,59 @@ fn section(eyebrow: &'static str, heading: &'static str, t: Theme) -> impl IntoE
 /// Pack one terminal color run's RGB bytes into GPUI's numeric color format.
 fn rgb_array([r, g, b]: [u8; 3]) -> u32 {
     (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)
+}
+
+/// Pick the first installed family from preferred defaults without bundling fonts.
+fn choose_font(
+    installed: &[String],
+    preferred: &[&'static str],
+    fallback: &'static str,
+) -> SharedString {
+    preferred
+        .iter()
+        .find(|name| {
+            installed
+                .iter()
+                .any(|value| value.eq_ignore_ascii_case(name))
+        })
+        .copied()
+        .unwrap_or(fallback)
+        .into()
+}
+
+/// Draw one consistent, recolored 14-pixel SVG glyph.
+fn frame_icon(path: &'static str, color: u32) -> impl IntoElement {
+    gpui::svg().size(px(14.)).path(path).text_color(rgb(color))
+}
+
+/// Create a 27-pixel hit target around a narrow title-bar glyph.
+fn icon_button(
+    id: impl Into<gpui::ElementId>,
+    path: &'static str,
+    t: Theme,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(27.))
+        .flex_shrink_0()
+        .rounded(px(6.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(rgb(t.border)))
+        .child(frame_icon(path, t.muted))
+}
+
+/// Provide a quiet, responsive frame for one settings group.
+fn settings_card(t: Theme) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .min_w(px(210.))
+        .flex_1()
+        .rounded(px(8.))
+        .p_4()
+        .bg(rgb(t.panel))
 }

@@ -11,13 +11,31 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
-use vt100::{Color, Parser, Screen};
+use vt100::{Callbacks, Color, Parser, Screen};
 
 const MAX_ROWS: u16 = 160;
 const MAX_COLS: u16 = 320;
 const SCROLLBACK_LINES: usize = 2_000;
 const MAX_INPUT: usize = 16 * 1024;
 const QUEUE_DEPTH: usize = 32;
+
+// This fixed script runs inside only the new PowerShell session. The user's
+// profile (and therefore their prompt definition) still loads normally.
+const POWERSHELL_SESSION_INIT: &str = r#"
+try {
+    [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    $global:OutputEncoding = [Console]::OutputEncoding
+} catch {}
+try {
+    if (-not (Get-Module -Name PSReadLine)) {
+        Import-Module -Name PSReadLine -ErrorAction Stop
+    }
+    Set-PSReadLineKeyHandler -Chord Tab -Function MenuComplete -ErrorAction Stop
+    Set-PSReadLineKeyHandler -Chord UpArrow -Function PreviousHistory -ErrorAction Stop
+    Set-PSReadLineKeyHandler -Chord DownArrow -Function NextHistory -ErrorAction Stop
+} catch {}
+"#;
 
 /// The local program to start in a new terminal tab.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -103,6 +121,12 @@ pub struct Snapshot {
     pub bracketed_paste: bool,
     /// Whether the shell or its output reader is still active.
     pub running: bool,
+    /// Native exit status, if the shell has finished and supplied a status.
+    pub exit_code: Option<u32>,
+    /// Total bytes consumed from the native output stream, including ANSI bytes.
+    pub output_bytes: u64,
+    /// Cursor-status reports successfully written back to the native PTY.
+    pub cursor_replies_sent: u64,
     /// Last asynchronous PTY error, if a native I/O operation failed.
     pub error: Option<String>,
 }
@@ -160,11 +184,48 @@ impl Navigation {
     }
 }
 
+/// A cursor-position reply from the parser, coalesced into a single slot.
+#[derive(Default)]
+struct ProtocolReplies {
+    cursor: Option<(u16, u16, bool)>,
+}
+
+impl Callbacks for ProtocolReplies {
+    /// Handle the standard/private cursor-status query through parsed CSI data.
+    /// Responses use only bounded emulator coordinates, never raw child text.
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut Screen,
+        i1: Option<u8>,
+        i2: Option<u8>,
+        params: &[&[u16]],
+        action: char,
+    ) {
+        if action == 'n' && matches!(i1, None | Some(b'?')) && i2.is_none() && params == [&[6]] {
+            let (row, col) = screen.cursor_position();
+            let (rows, cols) = screen.size();
+            self.cursor = Some((
+                row.saturating_add(1).min(rows),
+                col.saturating_add(1).min(cols),
+                i1.is_some(),
+            ));
+        }
+    }
+}
+
+/// Construct a `rows × cols` emulator with bounded history and CSI replies.
+fn terminal_parser(rows: u16, cols: u16, history: usize) -> Parser<ProtocolReplies> {
+    Parser::new_with_callbacks(rows, cols, history, ProtocolReplies::default())
+}
+
 /// The terminal emulator and native session flags, protected together.
 struct State {
-    parser: Parser,
+    parser: Parser<ProtocolReplies>,
     process_running: bool,
     reader_running: bool,
+    exit_code: Option<u32>,
+    output_bytes: u64,
+    cursor_replies_sent: u64,
     error: Option<String>,
 }
 
@@ -198,6 +259,7 @@ impl Shared {
 enum Request {
     Write(Vec<u8>),
     Resize(PtySize),
+    Wake,
 }
 
 /// A real shell controlled through a native PTY, with a bounded ANSI viewport.
@@ -253,9 +315,12 @@ impl Terminal {
 
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
-                parser: Parser::new(rows, cols, SCROLLBACK_LINES),
+                parser: terminal_parser(rows, cols, SCROLLBACK_LINES),
                 process_running: true,
                 reader_running: true,
+                exit_code: None,
+                output_bytes: 0,
+                cursor_replies_sent: 0,
                 error: None,
             }),
             revision: AtomicU64::new(1),
@@ -271,9 +336,10 @@ impl Terminal {
             .map_err(|err| TerminalError::Start(format!("start shell watcher: {err}")))?;
 
         let worker = Arc::clone(&shared);
+        let reader_queue = requests.clone();
         thread::Builder::new()
             .name("flux-pty-read".into())
-            .spawn(move || read_output(reader, &worker))
+            .spawn(move || read_output(reader, &reader_queue, &worker))
             .map_err(|err| TerminalError::Start(format!("start PTY reader: {err}")))?;
 
         let worker = Arc::clone(&shared);
@@ -432,6 +498,9 @@ fn shell_command(shell: Shell) -> Result<CommandBuilder, TerminalError> {
     };
     if matches!(shell, Shell::PowerShell) || (cfg!(windows) && matches!(shell, Shell::Default)) {
         command.arg("-NoLogo");
+        command.arg("-NoExit");
+        command.arg("-EncodedCommand");
+        command.arg(encode_powershell_command(POWERSHELL_SESSION_INIT));
     }
     if matches!(shell, Shell::CommandPrompt) {
         command.arg("/D");
@@ -439,6 +508,34 @@ fn shell_command(shell: Shell) -> Result<CommandBuilder, TerminalError> {
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
     Ok(command)
+}
+
+/// Return the standard Base64 encoding of the UTF-16LE PowerShell `script`.
+///
+/// PowerShell's documented `-EncodedCommand` format keeps the fixed bootstrap
+/// in one argument on Windows and Unix, regardless of embedded quotes/newlines.
+fn encode_powershell_command(script: &str) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let utf16_le: Vec<_> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut encoded = String::with_capacity(utf16_le.len().div_ceil(3) * 4);
+    for chunk in utf16_le.chunks(3) {
+        let a = chunk[0];
+        let b = chunk.get(1).copied().unwrap_or(0);
+        let c = chunk.get(2).copied().unwrap_or(0);
+        encoded.push(char::from(DIGITS[usize::from(a >> 2)]));
+        encoded.push(char::from(DIGITS[usize::from((a & 3) << 4 | b >> 4)]));
+        encoded.push(if chunk.len() > 1 {
+            char::from(DIGITS[usize::from((b & 15) << 2 | c >> 6)])
+        } else {
+            '='
+        });
+        encoded.push(if chunk.len() > 2 {
+            char::from(DIGITS[usize::from(c & 63)])
+        } else {
+            '='
+        });
+    }
+    encoded
 }
 
 /// Validate and encode clipboard `text` for the selected bracketed-paste mode.
@@ -463,17 +560,29 @@ fn paste_bytes(text: &str, bracketed: bool) -> Result<Vec<u8>, TerminalError> {
     Ok(result)
 }
 
-/// Read bounded chunks from `reader` into `shared`, signalling each parsed update.
-fn read_output(mut reader: Box<dyn Read + Send>, shared: &Shared) {
+/// Parse bounded chunks from `reader`, notify snapshot readers through `shared`,
+/// and request a writer wake through `requests` when CSI requires a reply.
+fn read_output(mut reader: Box<dyn Read + Send>, requests: &SyncSender<Request>, shared: &Shared) {
     let mut bytes = [0u8; 8192];
     loop {
         match reader.read(&mut bytes) {
             Ok(0) => break,
             Ok(len) => {
-                shared.lock().parser.process(&bytes[..len]);
+                let needs_reply = {
+                    let mut state = shared.lock();
+                    state.output_bytes = state.output_bytes.saturating_add(len as u64);
+                    state.parser.process(&bytes[..len]);
+                    state.parser.callbacks().cursor.is_some()
+                };
+                // A full queue already wakes the worker, which always picks a
+                // pending protocol reply before processing unrelated UI input.
+                if needs_reply {
+                    let _ = requests.try_send(Request::Wake);
+                }
                 shared.modified();
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => break,
             // Linux PTY masters report EOF as EIO when their slave is closed.
             #[cfg(target_os = "linux")]
             Err(err) if err.raw_os_error() == Some(5) => break,
@@ -501,9 +610,27 @@ fn apply_requests(
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
+        let cursor = shared.lock().parser.callbacks_mut().cursor.take();
+        if let Some((row, col, is_private)) = cursor {
+            // ConPTY may block all output until an initial cursor-state reply.
+            let prefix = if is_private { "?" } else { "" };
+            // Write the entire escape sequence together. Using write! on the
+            // pipe may split one CSI report into multiple native writes.
+            let reply = format!("\x1b[{prefix}{row};{col}R");
+            if let Err(err) = writer.write_all(reply.as_bytes()) {
+                shared.fail(format!("Reply to PTY cursor query: {err}"));
+                break;
+            }
+            let mut state = shared.lock();
+            state.cursor_replies_sent = state.cursor_replies_sent.saturating_add(1);
+            shared.modified();
+        }
         match request {
+            Request::Wake => {}
             Request::Write(bytes) => {
-                if let Err(err) = writer.write_all(&bytes).and_then(|()| writer.flush()) {
+                // The native writer is unbuffered. A Windows pipe flush can
+                // wait on ConPTY and prevent the protocol reply from being sent.
+                if let Err(err) = writer.write_all(&bytes) {
                     if shared.lock().process_running {
                         shared.fail(format!("Write to PTY: {err}"));
                     }
@@ -533,7 +660,8 @@ fn apply_requests(
 fn watch_child(mut child: ChildGuard, shutdown: Receiver<()>, shared: &Shared) {
     while let Some(process) = child.0.as_mut() {
         match process.try_wait() {
-            Ok(Some(_)) => {
+            Ok(Some(status)) => {
+                shared.lock().exit_code = Some(status.exit_code());
                 child.0 = None;
                 break;
             }
@@ -578,6 +706,9 @@ fn render_snapshot(state: &State) -> Snapshot {
         application_cursor: screen.application_cursor(),
         bracketed_paste: screen.bracketed_paste(),
         running: state.process_running || state.reader_running,
+        exit_code: state.exit_code,
+        output_bytes: state.output_bytes,
+        cursor_replies_sent: state.cursor_replies_sent,
         error: state.error.clone(),
     }
 }

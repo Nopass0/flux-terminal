@@ -1,0 +1,14 @@
+# Activate explicitly: dm --env release build
+build:
+  output_dir: target/dev-manager/release
+  clean: false
+  stages:
+    - name: Verify native terminal
+      source: desktop
+      command: cargo test --locked
+    - name: Compile Flux Terminal (release)
+      source: desktop
+      command: cargo build --locked --release
+      artifacts:
+        - target/release/flux-terminal
+        - target/release/flux-terminal.exe
