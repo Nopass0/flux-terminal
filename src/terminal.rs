@@ -125,6 +125,8 @@ pub struct Snapshot {
     pub exit_code: Option<u32>,
     /// Total bytes consumed from the native output stream, including ANSI bytes.
     pub output_bytes: u64,
+    /// Cursor-status reports successfully written back to the native PTY.
+    pub cursor_replies_sent: u64,
     /// Last asynchronous PTY error, if a native I/O operation failed.
     pub error: Option<String>,
 }
@@ -223,6 +225,7 @@ struct State {
     reader_running: bool,
     exit_code: Option<u32>,
     output_bytes: u64,
+    cursor_replies_sent: u64,
     error: Option<String>,
 }
 
@@ -317,6 +320,7 @@ impl Terminal {
                 reader_running: true,
                 exit_code: None,
                 output_bytes: 0,
+                cursor_replies_sent: 0,
                 error: None,
             }),
             revision: AtomicU64::new(1),
@@ -610,10 +614,16 @@ fn apply_requests(
         if let Some((row, col, is_private)) = cursor {
             // ConPTY may block all output until an initial cursor-state reply.
             let prefix = if is_private { "?" } else { "" };
-            if let Err(err) = write!(writer, "\x1b[{prefix}{row};{col}R") {
+            // Write the entire escape sequence together. Using write! on the
+            // pipe may split one CSI report into multiple native writes.
+            let reply = format!("\x1b[{prefix}{row};{col}R");
+            if let Err(err) = writer.write_all(reply.as_bytes()) {
                 shared.fail(format!("Reply to PTY cursor query: {err}"));
                 break;
             }
+            let mut state = shared.lock();
+            state.cursor_replies_sent = state.cursor_replies_sent.saturating_add(1);
+            shared.modified();
         }
         match request {
             Request::Wake => {}
@@ -698,6 +708,7 @@ fn render_snapshot(state: &State) -> Snapshot {
         running: state.process_running || state.reader_running,
         exit_code: state.exit_code,
         output_bytes: state.output_bytes,
+        cursor_replies_sent: state.cursor_replies_sent,
         error: state.error.clone(),
     }
 }

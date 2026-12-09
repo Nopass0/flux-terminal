@@ -24,3 +24,5 @@ incremental = false
 # Linux-only ENOATTR alias; kernel xattrs report ENODATA on Linux.
 [patch.crates-io]
 xattr = { path = "vendor/xattr" }
+# A new, independent ConPTY does not inherit a parent terminal's cursor.
+portable-pty = { path = "vendor/portable-pty" }

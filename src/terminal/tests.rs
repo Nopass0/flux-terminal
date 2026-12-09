@@ -11,6 +11,7 @@ fn ansi_viewport_preserves_styled_runs_and_wide_text() {
         reader_running: true,
         exit_code: None,
         output_bytes: 0,
+        cursor_replies_sent: 0,
         error: None,
     };
     let view = render_snapshot(&state);
@@ -58,6 +59,7 @@ fn split_cyrillic_prompt_survives_alternate_screen() {
         reader_running: true,
         exit_code: None,
         output_bytes: 0,
+        cursor_replies_sent: 0,
         error: None,
     };
     let original = render_snapshot(&state);
@@ -201,7 +203,7 @@ fn windows_powershell_utf8_theme_completion_and_history() {
     // Restrict the test's history changes to the child after this setup.
     terminal.write(concat!(
         "Set-PSReadLineOption -HistorySaveStyle SaveNothing; ",
-        "function global:prompt { [string][char]27+'[32mFLUX-PS>' + [char]27 + '[0m ' }; ",
+        "function global:prompt { Write-Host 'FLUX-PS>' -ForegroundColor Green -NoNewline; ' ' }; ",
         "function global:FluxProbeCompletion { [Console]::WriteLine('FLUX-'+'COMPLETED') }; ",
         "$global:FluxProbeHistory=0; ",
         "[Console]::WriteLine(('{0}:{1}:{2}' -f [Console]::InputEncoding.CodePage,",
